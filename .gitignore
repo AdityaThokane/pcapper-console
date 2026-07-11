@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Runtime data - uploaded captures and analysis cache (these can contain
+# sensitive network data, never commit them)
+data/uploads/*
+!data/uploads/.gitkeep
+data/cache/*
+!data/cache/.gitkeep
+
+.DS_Store

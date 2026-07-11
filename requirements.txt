@@ -1,0 +1,20 @@
+# --- Dash web app ---
+# dash>=3.4 is required on Python 3.14+: earlier releases call the now-removed
+# pkgutil.find_loader() during debug/hot-reload startup (plotly/dash#3326).
+dash>=3.4
+plotly>=5.20
+
+# --- caching for analysis results ---
+diskcache>=5.6
+
+# --- pcapper's own dependencies (vendored package under ./pcapper) ---
+scapy>=2.5
+dpkt>=1.9.8
+cryptography>=42.0
+PyYAML>=6.0
+tomli>=2.0 ; python_version < "3.11"
+
+# --- optional, used by a handful of pcapper modules; safe to omit, those
+#     modules will just report the feature as unavailable ---
+geoip2>=4.7
+pefile>=2023.2.7

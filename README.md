@@ -1,0 +1,308 @@
+# PCAPPER Console
+
+A Dash web app that turns your `pcapper` analysis library into a point-and-click
+network/OT forensics tool: upload a `.pcap`/`.pcapng` file, click a module in the
+sidebar, get that module's analysis rendered in the browser. **113 analysis
+modules** are wired up out of the box, grouped into 9 categories (Core
+Network, Hosts, Web/App Protocols, Remote Access, Files & Carving, Security &
+Threat Hunting, Timeline, and 38 Industrial/OT protocols).
+
+```
+                ┌─────────────────────────────────────────┐
+                │              Browser (Dash)              │
+                │  Sidebar (113 modules)  |  Content panel  │
+                └───────────────┬───────────────────────────┘
+                                │  callbacks.py
+                ┌───────────────▼───────────────────────────┐
+                │  registry.py  -> which analyze_/render_   │
+                │  fn pair to call for the clicked module   │
+                └───────────────┬───────────────────────────┘
+                                │
+                ┌───────────────▼───────────────────────────┐
+                │     pcapper/  (your vendored library,     │
+                │     completely untouched)                 │
+                └─────────────────────────────────────────────┘
+```
+
+---
+
+## 1. Project layout
+
+```
+pcap_dash_project/
+├── pcapper/                # your library, vendored as-is (untouched)
+├── app.py                  # entry point - run this
+├── layout.py                # page skeleton: topbar, sidebar, content area
+├── callbacks.py              # all Dash callbacks (upload, module select, render)
+├── registry.py               # the 113-module catalog (see section 4)
+├── overview_view.py          # the one custom "dashboard" tab (KPIs + charts)
+├── ansi_render.py             # turns pcapper's colored text reports into safe HTML
+├── utils.py                   # file saving, caching, helpers
+├── assets/
+│   └── style.css              # dark "pro tool" theme (Dash auto-loads /assets)
+├── data/
+│   ├── uploads/                # saved capture files (gitignored)
+│   └── cache/                  # diskcache for analysis results (gitignored)
+├── requirements.txt
+└── README.md                   # this file
+```
+
+---
+
+## 2. Setup
+
+```bash
+cd pcap_dash_project
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+
+pip install -r requirements.txt
+
+python app.py
+```
+
+Open **http://127.0.0.1:8050** in your browser. Drop a `.pcap`/`.pcapng` file
+onto the upload box at the top, then click any module in the sidebar.
+
+That's it — no database, no build step. Everything in `pcapper/` is your
+original library, completely unmodified.
+
+---
+
+## 3. How a click turns into a report (the request lifecycle)
+
+1. **Upload.** `dcc.Upload` sends the file as base64. `callbacks.handle_upload`
+   decodes it, saves it under `data/uploads/<uuid>__<name>`, runs the cheap
+   `analyze_pcap()` just to get packet count/duration for the header, and
+   stores `{path, filename, size, packet_count}` in `dcc.Store(id="session-store")`
+   (browser-session-scoped, so two browser tabs don't collide).
+
+2. **Pick a module.** Every sidebar button has a *pattern-matching* id
+   `{"type": "module-btn", "step": "<name>"}`. One callback
+   (`select_module`) listens to all of them at once and writes whichever
+   `step` was clicked into `active-module-store`.
+
+3. **Render.** `render_content` is the single source of truth for the content
+   panel. It looks up the clicked step in `registry.MODULES_BY_STEP`, then:
+   - if it's `"overview"` → calls the custom dashboard in `overview_view.py`
+   - if it needs extra input (search query, IOC file, target IP) and doesn't
+     have it yet → shows a small input form instead of running anything
+   - otherwise → calls `utils.run_module(analyze_fn, render_fn, path)`, which
+     runs the module, gets pcapper's plain-text report back, and hands it to
+     `ansi_render.py`
+
+4. **Safe display.** pcapper's reports use ANSI color codes (the same ones
+   you see in the terminal). `ansi_render.py` converts those into HTML
+   `<span style="...">` tags — but because **pcap files can contain
+   attacker-controlled text** (hostnames, HTTP headers, file names...), the
+   resulting HTML is never injected into the main page. It's placed inside a
+   sandboxed `<iframe srcDoc=... sandbox="">`, which cannot execute scripts or
+   touch the parent page even if some payload string slipped past escaping.
+   This is a deliberate design choice for a tool whose entire job is
+   analyzing untrusted data.
+
+5. **Caching.** Every analysis result is cached on disk (`diskcache`, in
+   `data/cache/`) keyed by `(file path, module, arguments)`, with a 1‑hour
+   TTL. Switching tabs back and forth doesn't re-parse the pcap.
+
+---
+
+## 4. The module registry (`registry.py`)
+
+This file is the single source of truth. It was generated by cross-referencing
+`pcapper/cli.py` itself, so every `(analyze_fn, render_fn)` pairing is
+guaranteed to match what your official CLI does internally — not guessed from
+naming conventions. All 113 pairs were also smoke-tested end-to-end before
+delivery.
+
+Each entry is a `ModuleSpec`:
+
+```python
+ModuleSpec(
+    step="dns",
+    label="DNS",
+    category="Hosts & Name Discovery",
+    module="dns",                 # pcapper.dns
+    analyze_name="analyze_dns",
+    render_name="render_dns_summary",
+    input_kind="none",            # none | optional_text | required_text | required_file | required_host
+)
+```
+
+**Special cases** (7 of the 113 modules need more than just a file path):
+
+| Module | `input_kind` | What it needs |
+|---|---|---|
+| Keyword / Payload Search | `required_text` | a search term |
+| IOC Matching | `required_file` | an uploaded IOC list (one indicator per line) |
+| Host Deep-Dive | `required_host` | a target IP |
+| Host Timeline | `required_host` | a target IP |
+| IP ← MAC Lookup | `optional_text` | optional MAC filter (runs immediately showing everything, filter is optional) |
+| MAC ← IP Lookup | `optional_text` | optional IP filter |
+| Hostname Resolution | `optional_text` | optional IP filter |
+
+Everything else just needs the uploaded file.
+
+---
+
+## 5. Adding a brand-new analyzer module
+
+This was the actual goal — "if I want to apply any python file like analyser
+or discovery, click on that tab and get the result." Here's the whole
+process for adding one more:
+
+1. Write your function in (or alongside) `pcapper/`, following the existing
+   convention:
+   ```python
+   def analyze_my_thing(path: Path, show_status: bool = True, packets=None, meta=None) -> MyThingSummary:
+       ...
+   ```
+2. Write a matching renderer in `pcapper/reporting.py`:
+   ```python
+   def render_my_thing_summary(summary: MyThingSummary) -> str:
+       ...
+   ```
+3. Add one entry to `MODULES` in `registry.py`:
+   ```python
+   ModuleSpec(
+       step="my_thing",
+       label="My Thing",
+       category="Security & Threat Hunting",   # or any existing category
+       module="my_thing_module_filename",
+       analyze_name="analyze_my_thing",
+       render_name="render_my_thing_summary",
+   ),
+   ```
+4. Restart the app. A new button appears in the sidebar automatically — no
+   other code changes needed. This is the whole point of the registry
+   pattern: the sidebar, the run logic, the caching, and the safe rendering
+   are all generic and driven entirely by this one list.
+
+If your function needs extra input (like `search` or `hostdetails` do), set
+`input_kind` and `input_param`/`placeholder` — look at how `search` or
+`hostdetails` are defined in `registry.py` for the pattern, and you may need
+a small `elif mod.input_kind == "..."` branch in `callbacks.render_content`
+if it's a genuinely new *kind* of input (a dropdown, a number, etc.).
+
+---
+
+## 6. Giving a module its own custom dashboard (like Overview)
+
+Every module except Overview is rendered the same generic way (text report →
+colored HTML → sandboxed iframe). That's deliberately the *safe default* —
+it works for all 113 without per-module code, and looks like a clean
+terminal report.
+
+If you want a specific module to get a bespoke look (KPI cards, charts,
+tables) instead, follow the `overview_view.py` pattern:
+
+1. Create `<module>_view.py` with a function `build_<module>_layout(path) -> html.Div`
+   that calls the analyze_* function directly and builds Dash/Plotly
+   components from the dataclass fields (not from the rendered text).
+2. In `callbacks.render_content`, add a branch:
+   ```python
+   if step == "my_thing":
+       return build_my_thing_layout(path)
+   ```
+3. That's it — everything else (caching, error handling, sidebar) still
+   applies; you've just swapped the presentation layer for one module.
+
+`overview_view.py` is a complete worked example: it reads `OverviewSummary`'s
+`top_protocols`, `observed_ips`, and `hunt_leads` fields directly and turns
+them into a Plotly bar chart, a `dash_table.DataTable`, and a
+severity-colored lead list.
+
+---
+
+## 7. The 113 modules at a glance
+
+**Overview** (pinned) — KPI dashboard + protocol chart + top talkers + hunt leads
+
+**Core Network & Transport (17)** — ARP, Capture File Metadata, ICMP, IP↔MAC
+Lookups, IP Address Inventory, NTP, Packet Size Distribution, Protocol
+Breakdown, QoS/DSCP, Routing Protocols, Services Inventory, SRTP, TCP, UDP,
+VLAN Tags, WiFi/802.11
+
+**Hosts & Name Discovery (8)** — Active Directory Domain, DHCP, DNS, DoH/DoT,
+Host Deep-Dive, Host Inventory, Hostname Resolution, NetBIOS
+
+**Web & Application Protocols (12)** — AIM, CoAP, Email, FTP, HTTP, HTTP/2,
+MQTT, NFS, QUIC, SMB, TLS/SSL, Web Requests
+
+**Remote Access & Admin (12)** — Kerberos, LDAP, MSRPC, NTLM, PowerShell
+Remoting, RDP, SSH, TeamViewer, Telnet, VNC, WinRM, WMI
+
+**Files, Streams & Carving (3)** — Extracted Files, File Carving, TCP Stream
+Reassembly
+
+**Security & Threat Hunting (21)** — Beaconing/C2, Capture Health Check,
+Certificates, Cleartext Credentials, Compromise Indicators, CTF Flag Hunter,
+IOC Matching, MITRE ATT&CK Mapping, Malware Indicators, Obfuscation
+Detection, Port/Network Scans, Secrets/API Keys, SNMP, SSDP, Search,
+Strings, Suricata Matches, Syslog, Threat Detections, VPN
+
+**Timeline & Forensics (1)** — Host Timeline
+
+**Industrial / OT & ICS Protocols (38)** — Modbus, DNP3, BACnet, EtherNet/IP,
+PROFINET, Siemens S7comm, OPC UA, OPC Classic, EtherCAT, Omron FINS, Red Lion
+Crimson, PCWorx, Mitsubishi MELSEC, CIP, ODESYS, Niagara Fox, IEC 61850
+(MMS/GOOSE/Sampled Values), Allen-Bradley DF1/PCCC, GE CSP, Modicon, Yokogawa,
+Honeywell, HART-IP, ProConOS, ICCP/TASE.2, OT Safety Protocols, LLDP, PTP,
+Synchrophasor (C37.118), BSAP, GE Genisys, OT Command Inventory, Control Loop
+Stability, IEC 60870-5-101/103/104
+
+---
+
+## 8. Things worth knowing before you rely on this
+
+- **Upload size cap**: 500 MB by default (`utils.MAX_UPLOAD_MB`). Raise it if
+  you analyze larger captures; remember pcapper itself has its own internal
+  cache size limits (env vars `PCAPPER_CACHE_*`, see `pcapper/pcap_cache.py`).
+- **Single active capture per browser session.** Uploading a new file
+  replaces the old one in that session (it doesn't delete it from disk — old
+  files accumulate in `data/uploads/`; add a cron job or startup cleanup if
+  you run this long-term).
+- **Synchronous callbacks.** A very large pcap on a heavy module (e.g.
+  Threats, Overview, Files) could take a while; the UI will just show a
+  loading spinner during that time. If you start hitting multi-minute
+  analyses, look at [Dash's background callbacks](https://dash.plotly.com/background-callbacks)
+  (`@app.callback(..., background=True)` with a `DiskcacheManager` — you
+  already have `diskcache` installed) so the request doesn't block the whole
+  server.
+- **Don't run the dev server in production.** `app.run(debug=True)` is for
+  local use. For real deployment, run behind Gunicorn:
+  `gunicorn app:app.server -w 4 -b 0.0.0.0:8050` (note: `app.server` is the
+  underlying Flask app) and put it behind a reverse proxy with auth, since
+  this tool will be parsing — and displaying details from — your network
+  captures.
+- **Carving/file extraction** is analyzed in-memory by default (safe); the
+  underlying `analyze_carving()` supports writing extracted files to disk via
+  an `output_dir` argument if you want to build that out further (add a
+  per-session temp folder + a `dcc.Download` button).
+- **Multi-capture correlation.** pcapper's CLI supports batching/correlating
+  several pcaps at once for cross-capture analysis; this UI intentionally
+  keeps to "one capture at a time" for simplicity. If you need that, it's a
+  natural v2: extend `session-store` to hold a list of captures and add a
+  capture-switcher dropdown next to the upload box.
+
+---
+
+## 9. Troubleshooting
+
+- **"ModuleNotFoundError: No module named 'scapy'"** → `pip install -r requirements.txt`
+  inside your venv.
+- **`AttributeError: module 'pkgutil' has no attribute 'find_loader'`** (seen
+  on Python 3.14) → this is a [known Dash bug](https://github.com/plotly/dash/issues/3326):
+  `pkgutil.find_loader` was removed in Python 3.14, and Dash releases before
+  ~3.4 still call it during hot-reload startup. Fix: `pip install --upgrade dash`.
+  `app.py` already passes `dev_tools_hot_reload=False` as a belt-and-suspenders
+  workaround, so it should run even on an un-upgraded Dash — but upgrading is
+  the real fix and restores hot-reload.
+- **A module's tab shows a red "could not complete" box** → that's
+  `ansi_render.build_error_html_document` catching a real exception from
+  pcapper (e.g. an optional dependency like `geoip2` or `pefile` isn't
+  installed, or the protocol genuinely isn't present in your capture). The
+  rest of the app keeps working; only that one tab is affected.
+- **Icons in the sidebar look like little squares** → the Bootstrap Icons
+  CDN link in `app.py` (`EXTERNAL_STYLESHEETS`) couldn't be reached; check
+  your internet connection or self-host the font.
